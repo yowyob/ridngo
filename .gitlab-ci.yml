@@ -9,4 +9,4 @@ variables:
   CONTENEUR: ridngo-backend
   SONDE_DEV: https://ridngo-dev.yowyob.com/ride-api/actuator/health
   SERVICE_COMPOSE: ridngo-backend
-  PUBLICATION: "non"
+  PUBLICATION: "au-mieux"

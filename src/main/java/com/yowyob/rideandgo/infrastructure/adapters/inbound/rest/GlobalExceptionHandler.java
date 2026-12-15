@@ -25,6 +25,15 @@ public class GlobalExceptionHandler {
         return problemDetail;
     }
 
+    @ExceptionHandler(com.yowyob.rideandgo.domain.exception.MfaRequiredException.class)
+    public org.springframework.http.ResponseEntity<java.util.Map<String, String>> handleMfaRequired(
+            com.yowyob.rideandgo.domain.exception.MfaRequiredException e) {
+        return org.springframework.http.ResponseEntity.status(HttpStatus.ACCEPTED).body(java.util.Map.of(
+                "nextStep", "CONFIRM_MFA",
+                "mfaToken", e.getMfaToken(),
+                "channel", e.getChannel() == null ? "EMAIL" : e.getChannel()));
+    }
+
     @ExceptionHandler(IllegalStateException.class)
     public ProblemDetail handleIllegalState(IllegalStateException e) {
         return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, e.getMessage());
@@ -64,5 +73,12 @@ public class GlobalExceptionHandler {
     public ProblemDetail handleDriverNotValidated(
             com.yowyob.rideandgo.domain.exception.DriverProfileNotValidatedException e) {
         return ProblemDetail.forStatusAndDetail(HttpStatus.FORBIDDEN, e.getMessage());
+    }
+
+    // Kernel / services externes injoignables : 503 explicite au lieu d'un 500 générique
+    @ExceptionHandler(org.springframework.web.reactive.function.client.WebClientRequestException.class)
+    public ProblemDetail handleUpstreamUnavailable(Exception e) {
+        return ProblemDetail.forStatusAndDetail(HttpStatus.SERVICE_UNAVAILABLE,
+                "Service externe momentanément indisponible, réessayez dans quelques instants.");
     }
 }

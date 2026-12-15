@@ -61,9 +61,8 @@ public class OfferService implements
     private final ExternalUserPort externalUserPort;
     private final OfferCachePort cache;
     private final ObjectMapper objectMapper;
-
-    @Value("${application.payment.commission-rate:0.10}")
-    private double commissionRate;
+    // Taux de commission réglé par l'admin ; 0 pour un chauffeur abonné
+    private final PlatformService platformService;
 
     @Value("${application.notification.templates.new-offer:1}")
     private int tmplNewOffer;
@@ -84,7 +83,12 @@ public class OfferService implements
     // ==================================================================================
     @Override
     public Mono<Offer> createOffer(Offer request, UUID callerId) {
-        return userRepositoryPort.findUserById(callerId)
+        if (request.price() <= 0 || request.startPoint() == null || request.startPoint().isBlank()
+                || request.endPoint() == null || request.endPoint().isBlank()) {
+            return Mono.error(new IllegalArgumentException("Départ, arrivée et prix strictement positif obligatoires."));
+        }
+        return ensureUserExistsLocally(callerId)
+                .switchIfEmpty(Mono.error(new IllegalStateException("Profil utilisateur introuvable.")))
                 .flatMap(user -> {
                     // Logique métier : Si pas de numéro tiers, on prend celui du compte
                     String finalPhone = (request.passengerPhone() != null && !request.passengerPhone().isBlank())
@@ -142,10 +146,9 @@ public class OfferService implements
                     UUID driverId = geoResult.driverId();
                     return driverRepositoryPort.findById(driverId)
                             .filter(d -> d.isOnline() && d.isProfileValidated())
-                            .flatMap(driver -> paymentPort.getWalletByOwnerId(driverId)
-                                    .filter(wallet -> wallet.balance() >= (offer.price() * commissionRate))
-                                    .flatMap(wallet -> userRepositoryPort.findUserById(driverId))); // On retourne le
-                                                                                                    // User
+                            // Le Kernel ne laisse lire un wallet qu'à son titulaire (403 WALLET_ACCESS_DENIED même
+                            // pour le compte de service) : le solde est vérifié à la candidature, avec le token du chauffeur.
+                            .flatMap(driver -> userRepositoryPort.findUserById(driverId));
                 })
                 .collectList()
                 .flatMap(users -> {
@@ -161,9 +164,6 @@ public class OfferService implements
                             "price", String.valueOf(offer.price()),
                             "start", offer.startPoint());
 
-                    // 2. Préparer la liste des emails pour l'envoi groupé
-                    List<String> emails = new ArrayList<>();
-
                     // 3. Préparer les sauvegardes en base (Historique)
                     List<Mono<Void>> historySaves = new ArrayList<>();
 
@@ -174,8 +174,6 @@ public class OfferService implements
                     }
 
                     for (User user : users) {
-                        emails.add(user.email());
-
                         // Création de l'entrée historique pour CHAQUE chauffeur
                         Notification history = Notification.builder()
                                 .id(Utils.generateUUID())
@@ -188,20 +186,12 @@ public class OfferService implements
                                 .dataJson(json)
                                 .build();
 
-                        historySaves.add(historyRepositoryPort.save(history));
+                        // envoi selon les préférences de CHAQUE chauffeur (email, SMS, WhatsApp, push)
+                        historySaves.add(historyRepositoryPort.save(history)
+                                .then(dispatchNotification(user.id(), tmplNewOffer, data)));
                     }
 
-                    // 4. Exécuter : Sauvegarde Historique (Parallèle) ET Envoi Push (Groupé)
-                    Mono<Boolean> sendTask = sendNotificationPort.sendNotification(
-                            SendNotificationRequest.builder()
-                                    .notificationType(NotificationType.EMAIL)
-                                    .templateId(tmplNewOffer)
-                                    .to(emails)
-                                    .data(data)
-                                    .build());
-
-                    // On lance tout en même temps
-                    return Flux.merge(historySaves).then(sendTask).then();
+                    return Flux.merge(historySaves).then();
                 });
     }
 
@@ -218,6 +208,10 @@ public class OfferService implements
     public Flux<Offer> getAvailableOffers() {
         return ReactiveSecurityContextHolder.getContext()
                 .map(ctx -> UUID.fromString(ctx.getAuthentication().getName()))
+                // hors ligne (bouton STOP) ou profil non validé : aucune offre proposée
+                .flatMap(driverId -> driverRepositoryPort.findById(driverId)
+                        .filter(d -> d.isOnline() && d.isProfileValidated())
+                        .map(d -> driverId))
                 .flatMapMany(driverId ->
                 // TENTATIVE 1 : Recherche Géo
                 locationCachePort.getLocation(driverId)
@@ -312,17 +306,27 @@ public class OfferService implements
         return ensureUserExistsLocally(driverId)
                 .flatMap(driverUser -> repository.findById(offerId)
                         .switchIfEmpty(Mono.error(new OfferNotFoundException("Offre introuvable")))
-                        .flatMap(offer -> paymentPort.getWalletByOwnerId(driverId)
-                                .flatMap(wallet -> {
+                        // postuler ne doit pas rouvrir une offre attribuée, validée ou annulée
+                        .flatMap(offer -> isOpenForBids(offer) ? Mono.just(offer)
+                                : Mono.error(new OfferStatutNotMatchException(closedOfferMessage(offer))))
+                        .flatMap(offer -> driverRepositoryPort.findById(driverId)
+                                .switchIfEmpty(Mono.error(new IllegalStateException("Profil chauffeur introuvable : terminez votre inscription véhicule.")))
+                                .flatMap(d -> !d.isProfileValidated()
+                                        ? Mono.<Offer>error(new IllegalStateException("Votre profil chauffeur n'est pas encore validé."))
+                                        : !d.isOnline()
+                                                ? Mono.<Offer>error(new IllegalStateException("Vous êtes hors ligne : passez en ligne pour postuler."))
+                                                : Mono.just(offer)))
+                        .flatMap(offer -> platformService.commissionFor(driverId, offer.price())
+                                .flatMap(estimatedCommission -> estimatedCommission == 0 ? Mono.just(offer)
+                                        : paymentPort.getWalletByOwnerId(driverId).flatMap(wallet -> {
                                     // VÉRIFICATION COMMISSION : prix * taux < solde
-                                    double estimatedCommission = offer.price() * commissionRate;
                                     if (wallet.balance() < estimatedCommission) {
                                         return Mono.error(new IllegalStateException(
                                                 "Solde insuffisant pour couvrir la commission (" + estimatedCommission
                                                         + " F)."));
                                     }
                                     return Mono.just(offer);
-                                }))
+                                })))
                         .flatMap(offer -> {
                             if (offer.hasDriverApplied(driverId))
                                 return Mono.just(offer);
@@ -348,6 +352,19 @@ public class OfferService implements
                         }));
     }
 
+    private static boolean isOpenForBids(Offer offer) {
+        return offer.state() == OfferState.PENDING || offer.state() == OfferState.BID_RECEIVED;
+    }
+
+    private static String closedOfferMessage(Offer offer) {
+        return switch (offer.state()) {
+            case CANCELLED -> "Cette offre a été annulée par le passager.";
+            case VALIDATED -> "Cette course a déjà démarré.";
+            case DRIVER_SELECTED -> "Le passager a déjà choisi un chauffeur.";
+            default -> "L'offre n'est plus disponible.";
+        };
+    }
+
     // ==================================================================================
     // 3bis. RETRAIT DE CANDIDATURE (CHAUFFEUR)
     // ==================================================================================
@@ -358,6 +375,10 @@ public class OfferService implements
                     if (offer.selectedDriverId() != null && offer.selectedDriverId().equals(driverId)) {
                         return Mono.error(new IllegalStateException(
                                 "Vous avez déjà été sélectionné pour cette course, impossible d'annuler votre candidature."));
+                    }
+                    if (!isOpenForBids(offer)) {
+                        // ne pas remettre "en attente" une offre attribuée, validée ou annulée
+                        return Mono.error(new OfferStatutNotMatchException(closedOfferMessage(offer)));
                     }
                     if (offer.bids() == null || offer.bids().stream().noneMatch(b -> b.driverId().equals(driverId))) {
                         // Rien à retirer, on renvoie l'offre telle quelle
@@ -382,9 +403,13 @@ public class OfferService implements
     @Override
     public Mono<Offer> selectDriver(UUID offerId, UUID driverId) {
         return repository.findById(offerId)
+                .switchIfEmpty(Mono.error(new OfferNotFoundException("Offre introuvable")))
                 .flatMap(offer -> {
+                    if (offer.state() != OfferState.BID_RECEIVED && offer.state() != OfferState.DRIVER_SELECTED) {
+                        return Mono.error(new OfferStatutNotMatchException(closedOfferMessage(offer)));
+                    }
                     if (!offer.hasDriverApplied(driverId)) {
-                        return Mono.error(new IllegalArgumentException("Driver has not applied."));
+                        return Mono.error(new IllegalArgumentException("Ce chauffeur n'a pas (ou plus) postulé à votre offre."));
                     }
                     Offer updated = offer.withDriverSelected(driverId);
                     return repository.save(updated)
@@ -405,8 +430,37 @@ public class OfferService implements
     // ==================================================================================
     // 5. CONFIRMATION & CRÉATION TRIP (CHAUFFEUR)
     // ==================================================================================
+    /**
+     * Étape 1 de l'acceptation : le Kernel exige un code MFA pour débiter un wallet (428 sinon).
+     * Renvoie le challengeToken ; le code part chez le chauffeur. La référence est rejouée à l'étape 2.
+     */
+    public Mono<java.util.Map<String, Object>> startAcceptChallenge(UUID offerId, UUID driverId) {
+        return repository.findById(offerId)
+                .switchIfEmpty(Mono.error(new OfferNotFoundException("Offre introuvable")))
+                .flatMap(offer -> {
+                    if (offer.state() != OfferState.DRIVER_SELECTED) {
+                        return Mono.error(new OfferStatutNotMatchException("L'offre n'est plus disponible."));
+                    }
+                    if (offer.selectedDriverId() == null || !offer.selectedDriverId().equals(driverId)) {
+                        return Mono.error(new IllegalStateException("Vous n'êtes pas le chauffeur sélectionné."));
+                    }
+                    // Chauffeur abonné : aucune commission, donc pas de code à demander
+                    return platformService.commissionFor(driverId, offer.price())
+                            .flatMap(commission -> commission == 0
+                                    ? Mono.just(java.util.Map.<String, Object>of("subscribed", true, "commission", 0.0))
+                                    : paymentPort.getWalletByOwnerId(driverId)
+                                            .flatMap(wallet -> paymentPort.startPayment(wallet.id(), commission, commissionReference(offerId)))
+                                            .map(token -> java.util.Map.<String, Object>of("challengeToken", token,
+                                                    "commission", commission, "subscribed", false)));
+                });
+    }
+
+    private static String commissionReference(UUID offerId) {
+        return "RIDE-COMMISSION-" + offerId;
+    }
+
     @Transactional
-    public Mono<Ride> driverAcceptsOffer(UUID offerId, UUID driverId) {
+    public Mono<Ride> driverAcceptsOffer(UUID offerId, UUID driverId, String challengeToken, String code) {
         log.info("🏁 Driver {} is accepting Offer {}", driverId, offerId);
 
         return repository.findById(offerId)
@@ -420,11 +474,19 @@ public class OfferService implements
                         return Mono.error(new IllegalStateException("Vous n'êtes pas le chauffeur sélectionné."));
                     }
 
-                    // 1. Paiement effectif de la commission
-                    return paymentPort.getWalletByOwnerId(driverId)
-                            .flatMap(wallet -> paymentPort.processPayment(wallet.id(), offer.price()))
+                    // 1. Paiement effectif de la commission (rien à débiter pour un chauffeur abonné)
+                    return platformService.commissionFor(driverId, offer.price())
+                            .flatMap(commission -> {
+                                if (commission == 0) return Mono.<Void>empty();
+                                if (challengeToken == null || code == null || code.isBlank()) {
+                                    return Mono.<Void>error(new IllegalStateException("Code de confirmation de la commission requis."));
+                                }
+                                return paymentPort.getWalletByOwnerId(driverId)
+                                        .flatMap(wallet -> paymentPort.processPayment(wallet.id(), commission,
+                                                commissionReference(offerId), challengeToken, code.trim()));
+                            })
                             // 2. Mise à jour de l'Offre vers VALIDATED (Retrait de Redis Geo automatique)
-                            .then(updateOfferState(offer, OfferState.VALIDATED))
+                            .then(Mono.defer(() -> updateOfferState(offer, OfferState.VALIDATED)))
                             .thenReturn(offer);
                 })
                 .flatMap(offer -> {
@@ -502,27 +564,15 @@ public class OfferService implements
         log.info("📢 Notifying eligible drivers for offer {} (Number of places: {}, Price: {})", offer.id(),
                 offer.numberOfPlaces(), offer.price());
 
-        double requiredBalance = offer.price() * commissionRate;
-
         return driverRepositoryPort.findAll()
                 .filter(d -> d.isOnline() && d.isProfileCompleted() && d.isProfileValidated())
-                .flatMap(driver -> paymentPort.getWalletByOwnerId(driver.id())
-                        .filter(wallet -> wallet.balance() >= requiredBalance)
-                        .flatMap(wallet -> userRepositoryPort.findUserById(driver.id()))
-                        .map(User::email))
-                .collectList()
-                .flatMap(emails -> {
-                    if (emails.isEmpty())
-                        return Mono.empty();
-
-                    Map<String, String> data = Map.of(
-                            "offerId", offer.id().toString(),
-                            "price", String.valueOf(offer.price()),
-                            "start", offer.startPoint(),
-                            "end", offer.endPoint());
-
-                    return send(NotificationType.EMAIL, tmplNewOffer, emails, data);
-                })
+                // wallet illisible pour un tiers (voir notifyNearbyDrivers) : solde vérifié à la candidature
+                // chaque chauffeur reçoit selon ses préférences (email, SMS, WhatsApp, push)
+                .flatMap(driver -> dispatchNotification(driver.id(), tmplNewOffer, Map.of(
+                        "offerId", offer.id().toString(),
+                        "price", String.valueOf(offer.price()),
+                        "start", offer.startPoint(),
+                        "end", offer.endPoint())))
                 .then();
     }
 
@@ -557,13 +607,31 @@ public class OfferService implements
                                 .flatMap(token -> send(NotificationType.PUSH, templateId, List.of(token), data))
                                 .defaultIfEmpty(false));
                     }
-                    if (settings.emailEnabled()) {
-                        sendingTasks.add(userRepositoryPort.findUserById(userId)
-                                .flatMap(
-                                        user -> send(NotificationType.EMAIL, templateId, List.of(user.email()), data)));
+                    if (settings.emailEnabled() || settings.smsEnabled() || settings.whatsappEnabled()) {
+                        sendingTasks.add(userRepositoryPort.findUserById(userId).flatMap(user -> {
+                            List<Mono<Boolean>> byContact = new ArrayList<>();
+                            if (settings.emailEnabled() && user.email() != null)
+                                byContact.add(send(NotificationType.EMAIL, templateId, List.of(user.email()), data));
+                            String phone = internationalPhone(user.telephone());
+                            if (settings.smsEnabled() && phone != null)
+                                byContact.add(send(NotificationType.SMS, templateId, List.of(phone), data));
+                            if (settings.whatsappEnabled() && phone != null)
+                                byContact.add(send(NotificationType.WHATSAPP, templateId, List.of(phone), data));
+                            return Flux.merge(byContact).then(Mono.just(true));
+                        }));
                     }
                     return Flux.merge(sendingTasks).then();
                 });
+    }
+
+    /** Numéro au format E.164 attendu par Twilio / Meta ; les numéros locaux à 9 chiffres sont camerounais. */
+    static String internationalPhone(String phone) {
+        if (phone == null) return null;
+        String digits = phone.replaceAll("[^0-9+]", "");
+        if (digits.isEmpty()) return null;
+        if (digits.startsWith("+")) return digits;
+        if (digits.startsWith("00")) return "+" + digits.substring(2);
+        return digits.length() == 9 ? "+237" + digits : "+" + digits;
     }
 
     private Mono<Boolean> send(NotificationType type, int tmpl, List<String> to, Map<String, String> data) {

@@ -58,6 +58,32 @@ public class UserController {
                 .map(this::mapToResponse);
     }
 
+    @PostMapping(value = "/me/photo", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @Operation(summary = "Change ma photo de profil (stockée dans le Kernel, file-core)")
+    public Mono<UserResponse> updatePhoto(@RequestPart("file") FilePart file,
+            org.springframework.http.server.reactive.ServerHttpRequest request) {
+        if (file == null) {
+            return Mono.error(new IllegalArgumentException("Aucune photo envoyée."));
+        }
+        java.net.URI uri = request.getURI();
+        String base = uri.getScheme() + "://" + uri.getAuthority() + "/api/v1/users/photos/";
+        return UploadValidator.check(file)
+                .then(getCurrentUserId())
+                .flatMap(userId -> userUseCases.updateProfilePhoto(userId, file, base))
+                .map(this::mapToResponse);
+    }
+
+    @GetMapping("/photos/{fileId}")
+    @Operation(summary = "Contenu d'une photo de profil (public, pour <img>)")
+    public Mono<org.springframework.http.ResponseEntity<byte[]>> photo(@PathVariable String fileId) {
+        return userUseCases.getProfilePhoto(fileId)
+                .map(c -> org.springframework.http.ResponseEntity.ok()
+                        .contentType(MediaType.parseMediaType(c.contentType()))
+                        .cacheControl(org.springframework.http.CacheControl.maxAge(java.time.Duration.ofDays(1)))
+                        .body(c.bytes()))
+                .defaultIfEmpty(org.springframework.http.ResponseEntity.notFound().build());
+    }
+
     @PutMapping("/profile")
     @Operation(summary = "Update my profile")
     public Mono<UserResponse> updateProfile(@RequestBody UpdateUserProfileRequest request) {
@@ -82,7 +108,8 @@ public class UserController {
             @RequestPart(name = "registrationPhoto", required = false) FilePart registrationPhoto,
             @RequestPart(name = "serialPhoto", required = false) FilePart serialPhoto) {
 
-        return getCurrentUserId()
+        return UploadValidator.check(registrationPhoto).then(UploadValidator.check(serialPhoto))
+                .then(getCurrentUserId())
                 .flatMap(userId -> userService.upgradeToDriverComplete(
                         userId, request, registrationPhoto, serialPhoto));
     }
@@ -110,16 +137,37 @@ public class UserController {
 
     @GetMapping("/{userId}")
     public Mono<UserResponse> getUserById(@PathVariable UUID userId) {
-        return userUseCases.getUserById(userId).map(this::mapToResponse);
+        return isSelfOrAdmin(userId).flatMap(allowed -> userUseCases.getUserById(userId).map(this::mapToResponse)
+                .map(res -> {
+                    if (!allowed) { // pas de fuite email/téléphone vers les autres utilisateurs
+                        res.setEmail(null);
+                        res.setTelephone(null);
+                    }
+                    return res;
+                }));
     }
 
     @GetMapping("/drivers/{id}")
     @Operation(summary = "Get Driver Full Profile", description = "Aggregates User, Driver, Wallet and Vehicle data for a specific driver.")
     public Mono<FullDriverProfileResponse> getDriverById(@PathVariable UUID id) {
-        return userService.getFullDriverProfile(id);
+        return isSelfOrAdmin(id).flatMap(allowed -> userService.getFullDriverProfile(id).map(profile -> {
+            if (!allowed) { // le passager garde le téléphone du chauffeur, pas son solde ni son email
+                profile.setWallet(null);
+                if (profile.getUser() != null) profile.getUser().setEmail(null);
+            }
+            return profile;
+        }));
     }
 
     // --- HELPERS ---
+
+    private Mono<Boolean> isSelfOrAdmin(UUID targetId) {
+        return ReactiveSecurityContextHolder.getContext()
+                .map(SecurityContext::getAuthentication)
+                .map(auth -> targetId.toString().equals(auth.getName()) || auth.getAuthorities().stream()
+                        .anyMatch(a -> "RIDE_AND_GO_ADMIN".equals(a.getAuthority())))
+                .defaultIfEmpty(false);
+    }
 
     private Mono<UUID> getCurrentUserId() {
         return ReactiveSecurityContextHolder.getContext()

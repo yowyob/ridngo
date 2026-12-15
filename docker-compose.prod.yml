@@ -1,4 +1,4 @@
-# Ridngo (ride-and-go) backend — hexagonal WebFlux, ridngo.yowyob.com/ride-api.
+# Ridngo (ride-and-go) backend — hexagonal WebFlux, ${DOMAINE}/ride-api (dev : ridngo-dev.yowyob.com).
 # Autonome (Postgres schéma ride_and_go + Redis privés, Kafka mutualisé).
 services:
   ridngo-backend:
@@ -38,7 +38,7 @@ services:
     logging: { driver: "json-file", options: { max-size: "50m", max-file: "5" } }
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.ridngo-api.rule=Host(`ridngo.yowyob.com`) && PathPrefix(`/ride-api`)"
+      - "traefik.http.routers.ridngo-api.rule=Host(`${DOMAINE:?}`) && PathPrefix(`/ride-api`)"
       - "traefik.http.routers.ridngo-api.entrypoints=websecure"
       - "traefik.http.routers.ridngo-api.tls=true"
       - "traefik.http.routers.ridngo-api.tls.certresolver=letsencrypt"

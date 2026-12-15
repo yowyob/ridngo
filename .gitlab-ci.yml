@@ -1,0 +1,12 @@
+include:
+  - project: 'stsafack/yowyob-deploy-agent'
+    ref: main
+    file: '/ci/modele-service.yml'
+
+variables:
+  SERVICE: ridngo-back
+  DOSSIER_DEV: /home/gi/ridngo-back
+  CONTENEUR: ridngo-backend
+  SONDE_DEV: https://ridngo-dev.yowyob.com/ride-api/actuator/health
+  SERVICE_COMPOSE: ridngo-backend
+  PUBLICATION: "non"

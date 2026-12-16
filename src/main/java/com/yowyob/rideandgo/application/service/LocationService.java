@@ -1,5 +1,7 @@
 package com.yowyob.rideandgo.application.service;
 
+import com.yowyob.rideandgo.application.utils.Background;
+
 import com.yowyob.rideandgo.domain.ports.in.GetRideLocationUseCase;
 import com.yowyob.rideandgo.domain.ports.in.UpdateLocationUseCase;
 import com.yowyob.rideandgo.domain.ports.out.LocationCachePort;
@@ -33,9 +35,9 @@ public class LocationService implements UpdateLocationUseCase, GetRideLocationUs
                     String userIdStr = auth.getName(); 
                     try {
                         UUID userId = UUID.fromString(userIdStr);
-                        // Synchronisation asynchrone vers Yowyob Maps Tracking (non bloquant)
-                        mapGatewayService.recordPosition(userIdStr, latitude, longitude).subscribe();
-                        return locationCachePort.saveLocation(userId, latitude, longitude);
+                        // Suivi Yowyob Maps en tâche de fond (non bloquant, avec le jeton de l'utilisateur)
+                        return Background.run(mapGatewayService.recordPosition(userIdStr, latitude, longitude))
+                                .then(locationCachePort.saveLocation(userId, latitude, longitude));
                     } catch (IllegalArgumentException e) {
                         log.error("Security Context principal is not a valid UUID: {}", userIdStr);
                         return Mono.just(false);

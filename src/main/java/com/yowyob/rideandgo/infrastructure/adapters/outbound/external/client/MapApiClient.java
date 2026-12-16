@@ -1,6 +1,7 @@
 package com.yowyob.rideandgo.infrastructure.adapters.outbound.external.client;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -14,8 +15,11 @@ import java.util.Set;
 
 /**
  * Client HTTP vers la plateforme cartographique mutualisée Yowyob Location & Maps Platform.
- * Base URL : https://map.yowyob.com
- * Swagger  : https://map.yowyob.com/swagger-ui/index.html
+ * Base URL : https://map.yowyob.com — Swagger : https://map.yowyob.com/swagger-ui/index.html
+ * Authentification : X-Client-Id / X-Api-Key de l'application (+ jeton de l'utilisateur s'il y en a un).
+ *
+ * Les réponses sont lues en JsonNode : derrière la passerelle Yowyob elles peuvent arriver nues ou dans
+ * l'enveloppe {success, data, message, errorCode} ; MapGatewayService les déballe puis les convertit.
  */
 @HttpExchange("/maas-api/v1")
 public interface MapApiClient {
@@ -23,21 +27,22 @@ public interface MapApiClient {
     // ─── PLACES & AUTOCOMPLETE ───────────────────────────────────────────────
 
     @GetExchange("/places/autocomplete")
-    Mono<List<SearchSuggestion>> autocomplete(
+    Mono<JsonNode> autocomplete(
             @RequestParam("prefix") String prefix,
             @RequestParam(value = "lat", required = false) Double lat,
             @RequestParam(value = "lon", required = false) Double lon);
 
     @GetExchange("/places/search")
-    Mono<List<SearchSuggestion>> searchPlaces(
+    Mono<JsonNode> searchPlaces(
             @RequestParam("query") String query,
             @RequestParam(value = "lat", required = false) Double lat,
             @RequestParam(value = "lon", required = false) Double lon,
             @RequestParam(value = "category", required = false) String category,
             @RequestParam(value = "radiusMeters", required = false) Double radiusMeters);
 
+    /** Rend des {@link Place} (et non des suggestions). */
     @GetExchange("/places/nearby")
-    Mono<List<SearchSuggestion>> nearbyPlaces(
+    Mono<JsonNode> nearbyPlaces(
             @RequestParam("lat") Double lat,
             @RequestParam("lon") Double lon,
             @RequestParam(value = "radiusMeters", required = false) Double radiusMeters);
@@ -45,44 +50,38 @@ public interface MapApiClient {
     // ─── GEOCODING ───────────────────────────────────────────────────────────
 
     @GetExchange("/geocode/forward")
-    Mono<List<GeocodeResult>> forwardGeocode(
+    Mono<JsonNode> forwardGeocode(
             @RequestParam("query") String query,
             @RequestParam(value = "localeHint", required = false) String localeHint,
             @RequestParam(value = "biasArea", required = false) String biasArea);
 
     @GetExchange("/geocode/reverse")
-    Mono<ReverseGeocodeResult> reverseGeocode(
+    Mono<JsonNode> reverseGeocode(
             @RequestParam("lat") Double lat,
             @RequestParam("lon") Double lon);
 
     // ─── ROUTING ─────────────────────────────────────────────────────────────
 
     @PostExchange("/routing/route")
-    Mono<RouteProposal> computeRoute(@RequestBody RouteRequestBody request);
+    Mono<JsonNode> computeRoute(@RequestBody RouteRequestBody request);
 
     @PostExchange("/routing/matrix")
-    Mono<DistanceMatrix> computeMatrix(@RequestBody MatrixRequestBody request);
+    Mono<JsonNode> computeMatrix(@RequestBody MatrixRequestBody request);
 
-    // ─── TILES & STYLES ──────────────────────────────────────────────────────
+    // ─── TILES & STYLES (les tuiles elles-mêmes passent par le WebClient brut) ─
 
     @GetExchange("/tiles/styles/{themeType}")
-    Mono<MapStyle> getStyle(@PathVariable("themeType") String themeType);
-
-    @GetExchange("/tiles/styles/by-name/{name}")
-    Mono<MapStyle> getStyleByName(@PathVariable("name") String name);
+    Mono<JsonNode> getStyle(@PathVariable("themeType") String themeType);
 
     @PostExchange("/tiles/sessions")
-    Mono<IssuedTileSession> issueTileSession(@RequestBody TileSessionRequestBody request);
+    Mono<JsonNode> issueTileSession(@RequestBody TileSessionRequestBody request);
 
     // ─── TRACKING ────────────────────────────────────────────────────────────
 
     @PostExchange("/tracking/positions")
     Mono<Void> recordPosition(@RequestBody RecordPositionBody body);
 
-    @GetExchange("/tracking/positions/{entityId}")
-    Mono<TrackedEntity> getCurrentPosition(@PathVariable("entityId") String entityId);
-
-    // ─── DTOs ────────────────────────────────────────────────────────────────
+    // ─── DTOs (schémas de /v3/api-docs) ──────────────────────────────────────
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     record LatLonGeoPoint(Double lat, Double lon) {}
@@ -107,6 +106,15 @@ public interface MapApiClient {
             String address,
             String source,
             String ref) {}
+
+    /** Réponse de /places/nearby. */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record Place(
+            PlaceId id,
+            String name,
+            String category,
+            LatLonGeoPoint location,
+            Boolean verified) {}
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     record GeocodeResult(
@@ -185,10 +193,4 @@ public interface MapApiClient {
             Double longitude,
             String recordedAt,
             Double accuracyMeters) {}
-
-    @JsonIgnoreProperties(ignoreUnknown = true)
-    record TrackedEntity(
-            GeoPoint currentPosition,
-            String lastSeenAt,
-            String status) {}
 }

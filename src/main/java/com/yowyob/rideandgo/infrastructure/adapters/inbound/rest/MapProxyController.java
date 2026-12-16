@@ -13,101 +13,138 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Passerelle REST vers Yowyob Location & Maps Platform (map.yowyob.com).
- * Permet au web et au mobile d'accéder aux tuiles, styles, géocodage,
- * recherche de lieux et calcul d'itinéraire avec authentification plateforme mutualisée.
+ * Passerelle REST vers Yowyob Location & Maps Platform (map.yowyob.com) : le web et le mobile n'appellent
+ * jamais la plateforme directement (ses identifiants restent sur le serveur). Public : les tuiles sont chargées
+ * par la carte sans jeton et la page d'accueil montre la carte avant connexion.
  */
 @RestController
 @RequestMapping("/api/v1/maps")
 @RequiredArgsConstructor
-@Tag(name = "Maps-Controller", description = "Yowyob Maps Platform integration (geocoding, places, routing, tiles)")
+@Tag(name = "Maps-Controller", description = "Yowyob Maps Platform (géocodage, lieux, itinéraires, tuiles)")
 public class MapProxyController {
+
+    private static final int MAX_QUERY_LENGTH = 120;
+    private static final int MAX_POINTS = 25;
 
     private final MapGatewayService mapGatewayService;
 
     @GetMapping("/places/autocomplete")
-    @Operation(summary = "Autocomplete places via Yowyob Maps")
+    @Operation(summary = "Suggestions de lieux pendant la saisie")
     public Mono<List<MapApiClient.SearchSuggestion>> autocomplete(
             @RequestParam String prefix,
             @RequestParam(required = false) Double lat,
             @RequestParam(required = false) Double lon) {
-        return mapGatewayService.autocomplete(prefix, lat, lon);
+        String q = query(prefix);
+        if (q == null) return Mono.just(List.of());
+        boolean near = validPoint(lat, lon);
+        return mapGatewayService.autocomplete(q, near ? lat : null, near ? lon : null);
     }
 
     @GetMapping("/places/search")
-    @Operation(summary = "Search places via Yowyob Maps")
+    @Operation(summary = "Recherche de lieux")
     public Mono<List<MapApiClient.SearchSuggestion>> searchPlaces(
             @RequestParam String query,
             @RequestParam(required = false) Double lat,
             @RequestParam(required = false) Double lon,
             @RequestParam(required = false) String category,
             @RequestParam(required = false) Double radiusMeters) {
-        return mapGatewayService.searchPlaces(query, lat, lon, category, radiusMeters);
+        String q = query(query);
+        if (q == null) return Mono.just(List.of());
+        boolean near = validPoint(lat, lon);
+        return mapGatewayService.searchPlaces(q, near ? lat : null, near ? lon : null, category, radiusMeters);
     }
 
     @GetMapping("/places/nearby")
-    @Operation(summary = "Find nearby places via Yowyob Maps")
+    @Operation(summary = "Lieux autour d'un point")
     public Mono<List<MapApiClient.SearchSuggestion>> nearbyPlaces(
             @RequestParam Double lat,
             @RequestParam Double lon,
             @RequestParam(required = false) Double radiusMeters) {
+        requirePoint(lat, lon);
         return mapGatewayService.nearbyPlaces(lat, lon, radiusMeters);
     }
 
     @GetMapping("/geocode/forward")
-    @Operation(summary = "Forward geocode an address via Yowyob Maps")
+    @Operation(summary = "Adresse → coordonnées")
     public Mono<List<MapApiClient.GeocodeResult>> forwardGeocode(
             @RequestParam String query,
             @RequestParam(required = false) String localeHint,
             @RequestParam(required = false) String biasArea) {
-        return mapGatewayService.forwardGeocode(query, localeHint, biasArea);
+        String q = query(query);
+        if (q == null) return Mono.just(List.of());
+        return mapGatewayService.forwardGeocode(q, localeHint, biasArea);
     }
 
     @GetMapping("/geocode/reverse")
-    @Operation(summary = "Reverse geocode coordinates via Yowyob Maps")
+    @Operation(summary = "Coordonnées → adresse la plus proche")
     public Mono<MapApiClient.ReverseGeocodeResult> reverseGeocode(
             @RequestParam Double lat,
             @RequestParam Double lon) {
+        requirePoint(lat, lon);
         return mapGatewayService.reverseGeocode(lat, lon);
     }
 
     @PostMapping("/routing/route")
-    @Operation(summary = "Compute route via Yowyob Maps")
+    @Operation(summary = "Itinéraire (503 si la carte Yowyob est indisponible)")
     public Mono<MapApiClient.RouteProposal> computeRoute(@RequestBody RouteRequest request) {
-        String mode = (request.mode() == null || request.mode().isBlank()) ? "CAR" : request.mode();
-        return mapGatewayService.computeRoute(request.waypoints(), mode);
+        requirePoints(request.waypoints(), 2);
+        return mapGatewayService.computeRoute(request.waypoints(), request.mode());
     }
 
     @PostMapping("/routing/matrix")
-    @Operation(summary = "Compute distance/duration matrix via Yowyob Maps")
+    @Operation(summary = "Matrice distances / durées")
     public Mono<MapApiClient.DistanceMatrix> computeMatrix(@RequestBody MatrixRequest request) {
-        String mode = (request.mode() == null || request.mode().isBlank()) ? "CAR" : request.mode();
-        return mapGatewayService.computeMatrix(request.origins(), request.destinations(), mode);
+        requirePoints(request.origins(), 1);
+        requirePoints(request.destinations(), 1);
+        return mapGatewayService.computeMatrix(request.origins(), request.destinations(), request.mode());
     }
 
     @GetMapping("/tiles/styles/{themeType}")
-    @Operation(summary = "Get Yowyob Maps style JSON by theme (LIGHT, DARK, BRANDED)")
+    @Operation(summary = "Style de carte (LIGHT, DARK, BRANDED, OVERLAY)")
     public Mono<MapApiClient.MapStyle> getStyle(@PathVariable String themeType) {
         return mapGatewayService.getStyle(themeType);
     }
 
     @PostMapping("/tiles/sessions")
-    @Operation(summary = "Issue a Yowyob Maps tile session token")
+    @Operation(summary = "Jeton de session de tuiles")
     public Mono<MapApiClient.IssuedTileSession> issueTileSession(@RequestBody TileSessionRequest request) {
         return mapGatewayService.issueTileSession(
                 request.originHost(),
-                request.tileSetIds() != null ? request.tileSetIds() : Set.of("default"),
+                request.tileSetIds() != null && !request.tileSetIds().isEmpty() ? request.tileSetIds() : Set.of("default"),
                 Boolean.TRUE.equals(request.includeTerrain()));
     }
 
     @GetMapping("/tiles/tilesets/{tileSetId}/{z}/{x}/{y}")
-    @Operation(summary = "Fetch a map tile from Yowyob Maps")
+    @Operation(summary = "Tuile de carte")
     public Mono<ResponseEntity<byte[]>> getTile(
             @PathVariable String tileSetId,
             @PathVariable int z,
             @PathVariable int x,
             @PathVariable int y) {
         return mapGatewayService.getTile(tileSetId, z, x, y);
+    }
+
+    private static String query(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String q = raw.strip();
+        return q.length() > MAX_QUERY_LENGTH ? q.substring(0, MAX_QUERY_LENGTH) : q;
+    }
+
+    private static boolean validPoint(Double lat, Double lon) {
+        return lat != null && lon != null && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
+    }
+
+    private static void requirePoint(Double lat, Double lon) {
+        if (!validPoint(lat, lon)) {
+            throw new IllegalArgumentException("Coordonnées invalides.");
+        }
+    }
+
+    private static void requirePoints(List<MapApiClient.GeoPointDto> points, int min) {
+        if (points == null || points.size() < min || points.size() > MAX_POINTS
+                || points.stream().anyMatch(p -> p == null || !validPoint(p.lat(), p.lon()))) {
+            throw new IllegalArgumentException("Points invalides (de " + min + " à " + MAX_POINTS + " points).");
+        }
     }
 
     public record RouteRequest(List<MapApiClient.GeoPointDto> waypoints, String mode) {}

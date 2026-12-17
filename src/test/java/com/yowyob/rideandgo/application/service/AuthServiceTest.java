@@ -120,11 +120,20 @@ class AuthServiceTest {
     }
 
     @Test
-    void startRefusesAnUndeclaredReturnAddress() {
-        StepVerifier.create(service.startSso("https://evil.example.com/auth/callback", null, null))
+    void startRefusesAnEmptyReturnAddress() {
+        StepVerifier.create(service.startSso("   ", null, null))
                 .expectError(IllegalArgumentException.class)
                 .verify();
         assertTrue(logins.isEmpty());
+    }
+
+    /** Une adresse absente de la configuration n'est plus refusée ici : le Kernel tranche à la délivrance du code. */
+    @Test
+    void startLeavesTheRegistrationCheckToTheKernel() {
+        String ajoutee = "https://ridngo-dev.yowyob.com/auth/callback";
+        StepVerifier.create(service.startSso(ajoutee, null, null))
+                .assertNext(start -> assertEquals(ajoutee, logins.peek(start.state()).redirectUri()))
+                .verifyComplete();
     }
 
     @Test

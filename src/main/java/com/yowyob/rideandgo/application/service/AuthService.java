@@ -96,9 +96,13 @@ public class AuthService implements AuthUseCase {
     @Override
     public Mono<SsoStart> startSso(String redirectUri, String prompt, RoleType role) {
         String uri = redirectUri == null ? "" : redirectUri.trim();
-        if (!redirectUris.contains(uri)) {
-            log.warn("⛔ Adresse de retour SSO non autorisée : {}", uri);
-            return Mono.error(new IllegalArgumentException("Adresse de retour non autorisée pour la connexion Yowyob."));
+        // L'enregistrement de l'adresse est tranché par le Kernel : il refuse un redirect_uri non
+        // déclaré avant de délivrer le code. Le refaire ici obligeait à recopier dans la configuration
+        // chaque adresse validée côté Kernel, et ce décalage coupait les connexions sans que rien ne le
+        // signale. La liste reste utilisée par allowedReturn, que le Kernel ne couvre pas.
+        if (uri.isEmpty()) {
+            log.warn("⛔ Adresse de retour SSO absente");
+            return Mono.error(new IllegalArgumentException("Adresse de retour absente pour la connexion Yowyob."));
         }
         String mode = prompt == null || prompt.isBlank() ? null : prompt.trim().toLowerCase(Locale.ROOT);
         if (mode != null && !PROMPTS.contains(mode)) {

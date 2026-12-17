@@ -31,6 +31,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
+import org.springframework.test.util.ReflectionTestUtils;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -90,7 +92,7 @@ class AuthServiceTest {
 
     @BeforeEach
     void setUp() {
-        service = new AuthService(authPort, logins, drivers, users, externalUsers, spaces, sessionContext, TENANT,
+        service = new AuthService(authPort, logins, drivers, users, externalUsers, spaces, sessionContext,
                 List.of(WEB_CALLBACK, MOBILE_RELAY), Duration.ofMinutes(10), Duration.ofSeconds(5));
         when(sessionContext.runAs(any(), any(), any())).thenAnswer(inv -> inv.getArgument(2));
         when(spaces.getSpace(userId)).thenReturn(Mono.just(readySpace()));
@@ -169,22 +171,68 @@ class AuthServiceTest {
     }
 
     @Test
-    void plainLoginOfANewYowyobAccountCreatesAPassenger() {
+    void plainLoginOfANewYowyobAccountAsksForItsRole() {
         String state = pendingLogin(null);
         when(authPort.exchangeCode(eq("code-1"), anyString(), anyString()))
                 .thenReturn(Mono.just(kernelSession("t1", orgId)));
-        when(users.findUserById(userId))
-                .thenReturn(Mono.empty(), Mono.just(withRoles(userId, RoleType.RIDE_AND_GO_PASSENGER)));
+        when(users.findUserById(userId)).thenReturn(Mono.empty());
 
         StepVerifier.create(service.completeSso(state, "code-1"))
-                .assertNext(res -> assertEquals(List.of("RIDE_AND_GO_PASSENGER"), res.roles()))
+                .assertNext(res -> {
+                    assertTrue(res.roles().isEmpty());
+                    assertEquals("refresh-t1", res.refreshToken());
+                })
+                .verifyComplete();
+
+        verify(users, never()).save(any());
+        verify(spaces, never()).ensureSpace(any(), any(), any());
+    }
+
+    @Test
+    void chosenRoleCreatesTheAccountAndOpensTheSession() {
+        when(authPort.refreshToken("refresh-t1")).thenReturn(Mono.just(kernelSession("t2", orgId)));
+        when(users.findUserById(userId))
+                .thenReturn(Mono.empty(), Mono.just(withRoles(userId, RoleType.RIDE_AND_GO_DRIVER)));
+
+        StepVerifier.create(service.chooseRole("refresh-t1", RoleType.RIDE_AND_GO_DRIVER))
+                .assertNext(res -> {
+                    assertEquals(List.of("RIDE_AND_GO_DRIVER"), res.roles());
+                    assertEquals("t2", res.accessToken());
+                })
                 .verifyComplete();
 
         ArgumentCaptor<User> saved = ArgumentCaptor.forClass(User.class);
         verify(users).save(saved.capture());
-        assertEquals(Set.of(RoleType.RIDE_AND_GO_PASSENGER),
+        assertEquals(Set.of(RoleType.RIDE_AND_GO_DRIVER),
                 Set.copyOf(saved.getValue().roles().stream().map(Role::type).toList()));
-        verify(drivers, never()).createDriver(any());
+        verify(drivers).createDriver(userId);
+    }
+
+    @Test
+    void adminRoleCanNeverBeChosen() {
+        StepVerifier.create(service.chooseRole("refresh-t1", RoleType.RIDE_AND_GO_ADMIN))
+                .expectError(IllegalArgumentException.class)
+                .verify();
+        verify(authPort, never()).refreshToken(any());
+    }
+
+    @Test
+    void configuredAdminIsCreatedAsAdminOnFirstLogin() {
+        ReflectionTestUtils.setField(service, "adminEmails", List.of("boss@example.com", "peggy@example.com"));
+        String state = pendingLogin(null);
+        when(authPort.exchangeCode(eq("code-1"), anyString(), anyString()))
+                .thenReturn(Mono.just(kernelSession("t1", orgId)));
+        when(users.findUserById(userId))
+                .thenReturn(Mono.empty(), Mono.just(withRoles(userId, RoleType.RIDE_AND_GO_ADMIN)));
+
+        StepVerifier.create(service.completeSso(state, "code-1"))
+                .assertNext(res -> assertEquals(List.of("RIDE_AND_GO_ADMIN"), res.roles()))
+                .verifyComplete();
+
+        ArgumentCaptor<User> saved = ArgumentCaptor.forClass(User.class);
+        verify(users).save(saved.capture());
+        assertEquals(Set.of(RoleType.RIDE_AND_GO_ADMIN),
+                Set.copyOf(saved.getValue().roles().stream().map(Role::type).toList()));
     }
 
     @Test
@@ -241,25 +289,40 @@ class AuthServiceTest {
     }
 
     @Test
-    void anotherTenantIsRefused() {
+    void aUserOfAnotherTenantIsAccepted() {
         String state = pendingLogin(null);
         when(authPort.exchangeCode(eq("code-1"), anyString(), anyString())).thenReturn(Mono.just(new KernelSession(
-                userId, "22222222-2222-2222-2222-222222222222", orgId, null, "t1", "r1", "peggy", List.of())));
+                userId, "22222222-2222-2222-2222-222222222222", null, null, "t1", "r1", "peggy", List.of())));
+        when(users.findUserById(userId)).thenReturn(Mono.just(withRoles(userId, RoleType.RIDE_AND_GO_PASSENGER)));
+        when(spaces.getSpace(userId)).thenReturn(Mono.just(KernelSpace.notStarted(userId)));
 
         StepVerifier.create(service.completeSso(state, "code-1"))
-                .expectError(AuthenticationFailedException.class)
-                .verify();
-        verify(users, never()).save(any());
+                .assertNext(response -> assertEquals(List.of("RIDE_AND_GO_PASSENGER"), response.roles()))
+                .verifyComplete();
     }
 
     // ─── Espace Kernel ────────────────────────────────────────────────────────
+
+    @Test
+    void aPassengerIsAPlainYowyobUserWithoutKernelSpace() {
+        String state = pendingLogin(null);
+        when(authPort.exchangeCode(eq("code-1"), anyString(), anyString()))
+                .thenReturn(Mono.just(kernelSession("t1", null)));
+        when(users.findUserById(userId)).thenReturn(Mono.just(withRoles(userId, RoleType.RIDE_AND_GO_PASSENGER)));
+        when(spaces.getSpace(userId)).thenReturn(Mono.just(KernelSpace.notStarted(userId)));
+
+        StepVerifier.create(service.completeSso(state, "code-1"))
+                .assertNext(res -> assertEquals(List.of("RIDE_AND_GO_PASSENGER"), res.roles()))
+                .verifyComplete();
+        verify(spaces, never()).ensureSpace(any(), any(), any());
+    }
 
     @Test
     void kernelDefaultOrganizationIsAdoptedWithoutRefreshingTheToken() {
         String state = pendingLogin(null);
         when(authPort.exchangeCode(eq("code-1"), anyString(), anyString()))
                 .thenReturn(Mono.just(kernelSession("t1", orgId)));
-        when(users.findUserById(userId)).thenReturn(Mono.just(withRoles(userId, RoleType.RIDE_AND_GO_PASSENGER)));
+        when(users.findUserById(userId)).thenReturn(Mono.just(withRoles(userId, RoleType.RIDE_AND_GO_DRIVER)));
         when(spaces.getSpace(userId)).thenReturn(Mono.just(KernelSpace.notStarted(userId)));
         when(spaces.ensureSpace(userId, orgId, agencyId)).thenReturn(Mono.just(readySpace()));
 
@@ -275,7 +338,7 @@ class AuthServiceTest {
         String state = pendingLogin(null);
         when(authPort.exchangeCode(eq("code-1"), anyString(), anyString()))
                 .thenReturn(Mono.just(kernelSession("t1", null)));
-        when(users.findUserById(userId)).thenReturn(Mono.just(withRoles(userId, RoleType.RIDE_AND_GO_PASSENGER)));
+        when(users.findUserById(userId)).thenReturn(Mono.just(withRoles(userId, RoleType.RIDE_AND_GO_DRIVER)));
         when(spaces.getSpace(userId)).thenReturn(Mono.just(KernelSpace.notStarted(userId)));
         when(spaces.ensureSpace(eq(userId), isNull(), isNull())).thenReturn(Mono.just(readySpace()));
         when(authPort.refreshToken("refresh-t1")).thenReturn(Mono.just(kernelSession("t2", orgId)));
@@ -283,7 +346,7 @@ class AuthServiceTest {
         StepVerifier.create(service.completeSso(state, "code-1"))
                 .assertNext(res -> {
                     assertEquals("t2", res.accessToken());
-                    assertEquals(List.of("RIDE_AND_GO_PASSENGER"), res.roles());
+                    assertEquals(List.of("RIDE_AND_GO_DRIVER"), res.roles());
                 })
                 .verifyComplete();
     }
@@ -293,7 +356,7 @@ class AuthServiceTest {
         String state = pendingLogin(null);
         when(authPort.exchangeCode(eq("code-1"), anyString(), anyString()))
                 .thenReturn(Mono.just(kernelSession("t1", null)));
-        when(users.findUserById(userId)).thenReturn(Mono.just(withRoles(userId, RoleType.RIDE_AND_GO_PASSENGER)));
+        when(users.findUserById(userId)).thenReturn(Mono.just(withRoles(userId, RoleType.RIDE_AND_GO_DRIVER)));
         when(spaces.getSpace(userId)).thenReturn(Mono.just(KernelSpace.notStarted(userId)));
         when(spaces.ensureSpace(eq(userId), any(), any())).thenReturn(Mono.error(new IllegalStateException("KO")));
 
